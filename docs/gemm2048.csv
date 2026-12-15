@@ -1,0 +1,7 @@
+# GPU: NVIDIA GeForce RTX 5070 Ti Laptop GPU (CC 12.0, SMs=46) | n=2048 | reps=20
+variant,n,ms,tflops,rel_err_vs_cublas
+cublas_fp32_simt,2048,0.879699,19.529,0.000000e+00
+custom_smem_32x32,2048,12.377329,1.388,8.140448e-06
+custom_reg_4x4,2048,2.587768,6.639,8.140448e-06
+cublas_tf32_tc,2048,0.597173,28.769,4.226432e-04
+cublas_fp16_tc,2048,0.311936,55.075,4.230283e-04

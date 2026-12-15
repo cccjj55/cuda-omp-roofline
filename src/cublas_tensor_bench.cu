@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
+#include <cstring>
+#include "gemm_checks.h"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -50,6 +52,7 @@ __global__ void gemm_smem_32x32(const float* __restrict__ A, const float* __rest
 
 // Optimized: 64x64 block tile, BK=16, 16x16 threads computing 4x4 register tiles
 // Bank-conflict-free B layout (tx + c*16 stride = 1 bank across half-warp)
+template<bool Tail>
 __global__ void gemm_reg_4x4(const float* __restrict__ A, const float* __restrict__ B,
                              float* __restrict__ C, int n) {
     __shared__ float As[16][65];
@@ -67,13 +70,17 @@ __global__ void gemm_reg_4x4(const float* __restrict__ A, const float* __restric
     const int b_col = (tid & 15) << 2;   // 0, 4..60
 
     for (int t = 0; t < n; t += 16) {
-        const float4 va = *reinterpret_cast<const float4*>(&A[(row0 + a_row) * n + (t + a_col)]);
+        // n is a multiple of 32. A partial 64x64 tile can split rows/columns,
+        // but never a float4 load or the K loop. All threads reach both barriers.
+        const float4 va = Tail && row0 + a_row >= n ? make_float4(0, 0, 0, 0)
+            : *reinterpret_cast<const float4*>(&A[(row0 + a_row) * n + (t + a_col)]);
         As[a_col + 0][a_row] = va.x;
         As[a_col + 1][a_row] = va.y;
         As[a_col + 2][a_row] = va.z;
         As[a_col + 3][a_row] = va.w;
 
-        const float4 vb = *reinterpret_cast<const float4*>(&B[(t + b_row) * n + (col0 + b_col)]);
+        const float4 vb = Tail && col0 + b_col >= n ? make_float4(0, 0, 0, 0)
+            : *reinterpret_cast<const float4*>(&B[(t + b_row) * n + (col0 + b_col)]);
         Bs[b_row][b_col + 0] = vb.x;
         Bs[b_row][b_col + 1] = vb.y;
         Bs[b_row][b_col + 2] = vb.z;
@@ -101,7 +108,7 @@ __global__ void gemm_reg_4x4(const float* __restrict__ A, const float* __restric
         const int gr = row0 + ty * 4 + r;
         for (int c = 0; c < 4; ++c) {
             const int gc = col0 + tx + c * 16;
-            C[gr * n + gc] = acc[r][c];
+            if (!Tail || (gr < n && gc < n)) C[gr * n + gc] = acc[r][c];
         }
     }
 }
@@ -118,24 +125,24 @@ static float time_ms(cudaEvent_t t0, cudaEvent_t t1) {
     return ms;
 }
 
-static double max_rel_err_f32(const std::vector<float>& ref, const std::vector<float>& got) {
-    double max_d = 0.0, max_r = 0.0;
-    for (size_t i = 0; i < ref.size(); ++i) {
-        max_d = fmax(max_d, fabs((double)ref[i] - (double)got[i]));
-        max_r = fmax(max_r, fabs((double)ref[i]));
-    }
-    return max_d / fmax(1.0, max_r);
-}
-
 int main(int argc, char** argv) {
-    int n = argc > 1 ? std::atoi(argv[1]) : 2048;
-    int reps = argc > 2 ? std::atoi(argv[2]) : 20;
+    const bool probe = argc == 2 && std::strcmp(argv[1], "--probe96") == 0;
+    int n = probe ? 96 : 2048;
+    int reps = 20;
+    if (argc > 3 || (!probe && argc > 1 && !gemm::parse_positive(argv[1], n)) ||
+        (argc > 2 && !gemm::parse_positive(argv[2], reps)) || !gemm::supported(n)) {
+        std::fprintf(stderr, "usage: %s [n [reps]] | --probe96\n"
+                     "n must be a positive multiple of 32 with n*n <= INT_MAX; reps must be positive\n", argv[0]);
+        return 2;
+    }
 
     cudaDeviceProp prop{};
     CHECK_CUDA(cudaGetDeviceProperties(&prop, 0));
-    std::printf("# GPU: %s (CC %d.%d, SMs=%d) | n=%d | reps=%d\n",
-                prop.name, prop.major, prop.minor, prop.multiProcessorCount, n, reps);
-    std::printf("variant,n,ms,tflops,rel_err_vs_cublas\n");
+    std::printf("# GPU: %s (CC %d.%d, SMs=%d) | n=%d | ",
+                prop.name, prop.major, prop.minor, prop.multiProcessorCount, n);
+    if (probe) std::puts("coverage probe");
+    else std::printf("reps=%d\n", reps);
+
 
     const size_t elems = (size_t)n * n;
     const double flops = 2.0 * (double)n * (double)n * (double)n;
@@ -148,13 +155,12 @@ int main(int argc, char** argv) {
     }
 
     float *dA, *dB, *dC;
-    __half *dAh, *dBh, *dCh;
+    __half *dAh, *dBh;
     CHECK_CUDA(cudaMalloc(&dA, elems * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&dB, elems * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&dC, elems * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&dAh, elems * sizeof(__half)));
     CHECK_CUDA(cudaMalloc(&dBh, elems * sizeof(__half)));
-    CHECK_CUDA(cudaMalloc(&dCh, elems * sizeof(__half)));
     CHECK_CUDA(cudaMemcpy(dA, hA.data(), elems * sizeof(float), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(dB, hB.data(), elems * sizeof(float), cudaMemcpyHostToDevice));
     fp32_to_fp16<<<(int)std::min<size_t>(4096, (elems + 255) / 256), 256>>>(elems, dA, dAh);
@@ -168,100 +174,126 @@ int main(int argc, char** argv) {
     CHECK_CUDA(cudaEventCreate(&t0));
     CHECK_CUDA(cudaEventCreate(&t1));
 
-    // 1) cuBLAS FP32 SIMT (ground-truth reference on row-major A*B via B^T * A^T trick -> col-major C^T = B^T * A^T?
-    // Wait: row-major C = A*B <=> col-major C^T = B^T * A^T, i.e., cublasSgemm(N, N, n, n, n, B, A, C)!)
+    // Row-major C=A*B is column-major C^T=B^T*A^T.
+    auto fp32 = [&] {
+        CHECK_CUBLAS(cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n,
+                                 &alpha, dB, n, dA, n, &beta, dC, n));
+    };
+    auto shared = [&] {
+        gemm_smem_32x32<<<dim3(n / 32, n / 32), dim3(32, 32)>>>(dA, dB, dC, n);
+    };
+    auto reg = [&] {
+        dim3 grid((n + 63) / 64, (n + 63) / 64);
+        if (n % 64) gemm_reg_4x4<true><<<grid, dim3(16, 16)>>>(dA, dB, dC, n);
+        else gemm_reg_4x4<false><<<grid, dim3(16, 16)>>>(dA, dB, dC, n);
+    };
+    auto tf32 = [&] {
+        CHECK_CUBLAS(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &alpha,
+            dB, CUDA_R_32F, n, dA, CUDA_R_32F, n, &beta, dC, CUDA_R_32F, n,
+            CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    };
+    auto fp16 = [&] {
+        CHECK_CUBLAS(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &alpha,
+            dBh, CUDA_R_16F, n, dAh, CUDA_R_16F, n, &beta, dC, CUDA_R_32F, n,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    };
+    auto poison = [&] { CHECK_CUDA(cudaMemset(dC, 0xff, elems * sizeof(float))); };
+    auto read_back = [&] {
+        CHECK_CUDA(cudaGetLastError());
+        CHECK_CUDA(cudaMemcpy(hOut.data(), dC, elems * sizeof(float), cudaMemcpyDeviceToHost));
+        return gemm::compare(hRef, hOut);
+    };
+
     CHECK_CUBLAS(cublasSetMathMode(handle, CUBLAS_PEDANTIC_MATH));
-    CHECK_CUBLAS(cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &alpha, dB, n, dA, n, &beta, dC, n));
-    CHECK_CUDA(cudaDeviceSynchronize());
+    poison();
+    fp32();
     CHECK_CUDA(cudaMemcpy(hRef.data(), dC, elems * sizeof(float), cudaMemcpyDeviceToHost));
-    for (int w = 0; w < 3; ++w)
-        CHECK_CUBLAS(cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &alpha, dB, n, dA, n, &beta, dC, n));
-    CHECK_CUDA(cudaEventRecord(t0));
-    for (int r = 0; r < reps; ++r)
-        CHECK_CUBLAS(cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &alpha, dB, n, dA, n, &beta, dC, n));
-    CHECK_CUDA(cudaEventRecord(t1));
-    CHECK_CUDA(cudaEventSynchronize(t1));
-    float ms_cublas_fp32 = time_ms(t0, t1) / reps;
-    std::printf("cublas_fp32_simt,%d,%.4f,%.2f,%.3e\n", n, ms_cublas_fp32, flops / (ms_cublas_fp32 * 1e-3) / 1e12, 0.0);
+    if (gemm::compare(hRef, hRef).nonfinite) {
+        std::fprintf(stderr, "Non-finite cuBLAS FP32 reference\n");
+        return 1;
+    }
+    constexpr double fp32_tol = 1e-4, mixed_tol = 5e-3;
+    if (probe) {
+        // Check row-major layout independently before using cuBLAS as the oracle.
+        std::vector<float> cpu(elems);
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < n; ++j) {
+                double acc = 0.0;
+                for (int k = 0; k < n; ++k)
+                    acc += double(hA[i*n+k]) * hB[k*n+j];
+                cpu[i*n+j] = float(acc);
+            }
+        auto reference = gemm::compare(cpu, hRef);
+        std::printf("# cuBLAS vs CPU (FP64 accumulation): %.6e\n", reference.error);
+        if (!reference.passes(fp32_tol)) return 1;
 
-    // 2) Custom 32x32 shared-memory tiled
-    {
-        dim3 block(32, 32), grid(n / 32, n / 32);
-        gemm_smem_32x32<<<grid, block>>>(dA, dB, dC, n);
-        CHECK_CUDA(cudaDeviceSynchronize());
-        CHECK_CUDA(cudaMemcpy(hOut.data(), dC, elems * sizeof(float), cudaMemcpyDeviceToHost));
-        double err = max_rel_err_f32(hRef, hOut);
-        for (int w = 0; w < 3; ++w) gemm_smem_32x32<<<grid, block>>>(dA, dB, dC, n);
-        CHECK_CUDA(cudaEventRecord(t0));
-        for (int r = 0; r < reps; ++r) gemm_smem_32x32<<<grid, block>>>(dA, dB, dC, n);
-        CHECK_CUDA(cudaEventRecord(t1));
-        CHECK_CUDA(cudaEventSynchronize(t1));
-        float ms = time_ms(t0, t1) / reps;
-        std::printf("custom_smem_32x32,%d,%.4f,%.2f,%.3e\n", n, ms, flops / (ms * 1e-3) / 1e12, err);
+        // Negative control. Replay the old floor grid only on the safe 96 x 96
+        // case. The 32x32 kernel writes a complete answer before the first run.
+        auto floor_grid = [&] {
+            gemm_reg_4x4<false><<<dim3(1, 1), dim3(16, 16)>>>(dA, dB, dC, n);
+        };
+        std::printf("case,n,nonfinite,total,finite_error,verdict\n");
+        auto observe = [&](const char* label) {
+            auto c = read_back();
+            std::printf("%s,%d,%zu,%zu,%.6e,%s\n", label, n, c.nonfinite, elems,
+                        c.error, c.passes(fp32_tol) ? "pass" : "fail");
+            return c;
+        };
+        poison();
+        shared();
+        floor_grid();
+        auto stale = observe("legacy_reused");
+        poison();
+        floor_grid();
+        auto missing = observe("legacy_isolated");
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < n; ++j)
+                if (std::isfinite(hOut[i*n+j]) != (i < 64 && j < 64)) return 1;
+        poison();
+        reg();
+        auto fixed = observe("tail_isolated");
+        if (!stale.passes(fp32_tol) || missing.nonfinite != elems - 64*64 ||
+            !fixed.passes(fp32_tol)) return 1;
+    } else {
+        // Poison before each independent correctness launch, outside timing.
+        // Never publish a partial CSV if a later variant fails validation.
+        struct Row { const char* name; float ms; double error; };
+        std::vector<Row> rows;
+        auto measure = [&](const char* name, auto launch, double tolerance) {
+            poison();
+            launch();
+            auto c = read_back();
+            if (!c.passes(tolerance)) {
+                std::fprintf(stderr, "%s failed: nonfinite=%zu, finite error=%.6e, limit=%.6e\n",
+                             name, c.nonfinite, c.error, tolerance);
+                std::exit(1);
+            }
+            for (int w = 0; w < 3; ++w) launch();
+            CHECK_CUDA(cudaEventRecord(t0));
+            for (int r = 0; r < reps; ++r) launch();
+            CHECK_CUDA(cudaEventRecord(t1));
+            CHECK_CUDA(cudaEventSynchronize(t1));
+            const float ms = time_ms(t0, t1) / reps;
+            if (!(ms > 0)) std::exit(1);
+            rows.push_back({name, ms, c.error});
+        };
+        measure("cublas_fp32_simt", fp32, fp32_tol);
+        measure("custom_smem_32x32", shared, fp32_tol);
+        measure("custom_reg_4x4", reg, fp32_tol);
+        CHECK_CUBLAS(cublasSetMathMode(handle, CUBLAS_TF32_TENSOR_OP_MATH));
+        measure("cublas_tf32_tc", tf32, mixed_tol);
+        CHECK_CUBLAS(cublasSetMathMode(handle, CUBLAS_DEFAULT_MATH));
+        measure("cublas_fp16_tc", fp16, mixed_tol);
+        std::printf("variant,n,ms,tflops,rel_err_vs_cublas\n");
+        for (const auto& row : rows)
+            std::printf("%s,%d,%.6f,%.3f,%.6e\n", row.name, n, row.ms,
+                        flops / (row.ms * 1e9), row.error);
     }
 
-    // 3) Custom 4x4 register-tiled (bank-conflict-free)
-    {
-        dim3 block(16, 16), grid(n / 64, n / 64);
-        gemm_reg_4x4<<<grid, block>>>(dA, dB, dC, n);
-        CHECK_CUDA(cudaDeviceSynchronize());
-        CHECK_CUDA(cudaMemcpy(hOut.data(), dC, elems * sizeof(float), cudaMemcpyDeviceToHost));
-        double err = max_rel_err_f32(hRef, hOut);
-        for (int w = 0; w < 3; ++w) gemm_reg_4x4<<<grid, block>>>(dA, dB, dC, n);
-        CHECK_CUDA(cudaEventRecord(t0));
-        for (int r = 0; r < reps; ++r) gemm_reg_4x4<<<grid, block>>>(dA, dB, dC, n);
-        CHECK_CUDA(cudaEventRecord(t1));
-        CHECK_CUDA(cudaEventSynchronize(t1));
-        float ms = time_ms(t0, t1) / reps;
-        std::printf("custom_reg_4x4,%d,%.4f,%.2f,%.3e\n", n, ms, flops / (ms * 1e-3) / 1e12, err);
-    }
-
-    // 4) cuBLAS TF32 Tensor Core
-    CHECK_CUBLAS(cublasSetMathMode(handle, CUBLAS_TF32_TENSOR_OP_MATH));
-    CHECK_CUBLAS(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &alpha,
-                              dB, CUDA_R_32F, n, dA, CUDA_R_32F, n, &beta,
-                              dC, CUDA_R_32F, n, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    CHECK_CUDA(cudaDeviceSynchronize());
-    CHECK_CUDA(cudaMemcpy(hOut.data(), dC, elems * sizeof(float), cudaMemcpyDeviceToHost));
-    double err_tf32 = max_rel_err_f32(hRef, hOut);
-    for (int w = 0; w < 3; ++w)
-        CHECK_CUBLAS(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &alpha,
-                                  dB, CUDA_R_32F, n, dA, CUDA_R_32F, n, &beta,
-                                  dC, CUDA_R_32F, n, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    CHECK_CUDA(cudaEventRecord(t0));
-    for (int r = 0; r < reps; ++r)
-        CHECK_CUBLAS(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &alpha,
-                                  dB, CUDA_R_32F, n, dA, CUDA_R_32F, n, &beta,
-                                  dC, CUDA_R_32F, n, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    CHECK_CUDA(cudaEventRecord(t1));
-    CHECK_CUDA(cudaEventSynchronize(t1));
-    float ms_tf32 = time_ms(t0, t1) / reps;
-    std::printf("cublas_tf32_tc,%d,%.4f,%.2f,%.3e\n", n, ms_tf32, flops / (ms_tf32 * 1e-3) / 1e12, err_tf32);
-
-    // 5) cuBLAS FP16 Tensor Core (FP32 accumulate, output FP16 or FP32)
-    CHECK_CUBLAS(cublasSetMathMode(handle, CUBLAS_DEFAULT_MATH));
-    CHECK_CUBLAS(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &alpha,
-                              dBh, CUDA_R_16F, n, dAh, CUDA_R_16F, n, &beta,
-                              dC, CUDA_R_32F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    CHECK_CUDA(cudaDeviceSynchronize());
-    CHECK_CUDA(cudaMemcpy(hOut.data(), dC, elems * sizeof(float), cudaMemcpyDeviceToHost));
-    double err_fp16 = max_rel_err_f32(hRef, hOut);
-    for (int w = 0; w < 3; ++w)
-        CHECK_CUBLAS(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &alpha,
-                                  dBh, CUDA_R_16F, n, dAh, CUDA_R_16F, n, &beta,
-                                  dC, CUDA_R_32F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    CHECK_CUDA(cudaEventRecord(t0));
-    for (int r = 0; r < reps; ++r)
-        CHECK_CUBLAS(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &alpha,
-                                  dBh, CUDA_R_16F, n, dAh, CUDA_R_16F, n, &beta,
-                                  dC, CUDA_R_32F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    CHECK_CUDA(cudaEventRecord(t1));
-    CHECK_CUDA(cudaEventSynchronize(t1));
-    float ms_fp16 = time_ms(t0, t1) / reps;
-    std::printf("cublas_fp16_tc,%d,%.4f,%.2f,%.3e\n", n, ms_fp16, flops / (ms_fp16 * 1e-3) / 1e12, err_fp16);
-
-    cublasDestroy(handle);
+    CHECK_CUDA(cudaEventDestroy(t0));
+    CHECK_CUDA(cudaEventDestroy(t1));
+    CHECK_CUBLAS(cublasDestroy(handle));
     cudaFree(dA); cudaFree(dB); cudaFree(dC);
-    cudaFree(dAh); cudaFree(dBh); cudaFree(dCh);
+    cudaFree(dAh); cudaFree(dBh);
     return 0;
 }

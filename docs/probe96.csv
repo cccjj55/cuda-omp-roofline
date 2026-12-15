@@ -1,0 +1,6 @@
+# GPU: NVIDIA GeForce RTX 5070 Ti Laptop GPU (CC 12.0, SMs=46) | n=96 | coverage probe
+# cuBLAS vs CPU (FP64 accumulation): 2.270482e-07
+case,n,nonfinite,total,finite_error,verdict
+legacy_reused,96,0,9216,6.054620e-07,pass
+legacy_isolated,96,5120,9216,5.664006e-07,fail
+tail_isolated,96,0,9216,6.054620e-07,pass

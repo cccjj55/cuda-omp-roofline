@@ -5,7 +5,7 @@ LDFLAGS ?= -fopenmp -lm
 SRC := src/kernels.c src/main.c
 BIN := build/bench
 
-.PHONY: all build test bench clean
+.PHONY: all build test bench clean gemm-checks cublas-test cublas-bench
 
 all: build
 
@@ -16,7 +16,7 @@ $(BIN): $(SRC) src/kernels.h
 	$(CC) $(CFLAGS) $(SRC) -o $(BIN) $(LDFLAGS)
 
 # correctness first: every optimized variant is diffed against the reference
-test: build
+test: build gemm-checks
 	./$(BIN) --quick > build/quick.csv
 	@echo "--- quick run ---"
 	@cat build/quick.csv
@@ -41,7 +41,17 @@ cuda:
 gpu-bench: cuda
 	./build/kernels_cuda 16777216 1048576 512
 
-cublas-bench:
+gemm-checks:
 	@mkdir -p build
-	$(NVCC) -O3 -std=c++17 -arch=$(CUDA_ARCH) -lcublas src/cublas_tensor_bench.cu -o build/cublas_tensor_bench
+	$(CXX) -std=c++17 -Wall -Wextra tests/gemm_checks.cpp -o build/gemm_checks
+	./build/gemm_checks
+
+build/cublas_tensor_bench: src/cublas_tensor_bench.cu src/gemm_checks.h
+	@mkdir -p build
+	$(NVCC) -O3 -std=c++17 -arch=$(CUDA_ARCH) $< -lcublas -o $@
+
+cublas-test: gemm-checks build/cublas_tensor_bench
+	python3 tests/gemm_gpu.py ./build/cublas_tensor_bench
+
+cublas-bench: build/cublas_tensor_bench
 	./build/cublas_tensor_bench 2048 20

@@ -1,9 +1,28 @@
-# cuda-omp-roofline
+# CUDA / OpenMP · 一个漏算 5,120 个元素却通过校验的 GEMM
 
-> **Why I wrote this:** Moving from COMSOL/Python to C and CUDA, I got tired of guessing whether
-> a slow kernel was memory-bound, launch-bound, or just wrong. So I wrote one small C11 + CUDA
-> harness that refuses to print a timing number until it checks `max|diff|` against a CPU reference
-> on non-zero data—and plots where every kernel lands on the CPU and RTX 5070 Ti roofline.
+给推理服务的线性层选算子时，先用一个小矩阵复现形状切换。假设有 96 个 token，每个 token 含 96 个特征，乘上 96 × 96 的投影矩阵。旧版寄存器分块只算了左上角 64 × 64，缓冲区里上个核留下的答案让误差检查照样通过。
+
+[看 GPU 原始输出](docs/probe96.csv) · [定位 CUDA 实现](src/cublas_tensor_bench.cu) · [查看自动回归](tests/gemm_gpu.py) · [查看吞吐量](docs/gemm2048.csv)
+
+**想看整模型推理？** [仓储事件续写实验](inference/README.md)单独测了一个小型因果 Transformer。固定 8 个输入和 8 个输出 token，离线 batch 从 1 增至 4 时，总吞吐从 1,304 提高到 4,236 token/s，首 token 延迟从 0.795 升至 0.955 ms。模型使用 PyTorch 算子和合成序列，下面的手写 GEMM 单独测试。
+
+![96×96 GPU 对照。复用缓冲区时残留 5120 个值，预填 NaN 后暴露漏写，修复后全部 9216 个位置都有新结果。](docs/gemm_coverage.png)
+
+**我做的改动**　把 64 × 64 网格向上取整，越界加载补零，写回时屏蔽越界位置。对齐尺寸保留原有快路径。每个变体先在预填 NaN 的独立校验轮上运行，非有限数或误差超限时整组停止输出计时。
+
+- **正确性**　RTX 5070 Ti Laptop 上，漏写从 5,120 降到 0，修复后的归一化误差为 `6.05e-7`。探针同时用 CPU 双精度累加核对 cuBLAS FP32 参考，误差为 `2.27e-7`。
+- **性能**　另一组 2,048 阶方阵上，同为 FP32，32 × 32 共享内存核与 4 × 4 寄存器核分别为 **1.388、6.639 TFLOP/s**，cuBLAS 为 **19.529 TFLOP/s**。这是一次 CUDA 12.8 的算子测试，采用合成输入、3 次预热和 20 次设备执行取均值，未计入传输、校验或模型推理。
+
+```bash
+make gemm-checks                             # 仅需 C++17，检查参数、NaN、Inf 和阈值
+make cublas-test CUDA_ARCH=sm_120            # CUDA + cuBLAS，7 种尺寸 × 5 个变体
+./build/cublas_tensor_bench --probe96        # 重放假通过、漏写与修复
+./build/cublas_tensor_bench 2048 20          # 输出计时 CSV
+```
+
+只支持边长为 32 的正整数倍且索引能放进 32 位有符号整数的方阵。误差为 `max|out-ref| / max(1, max|ref|)`，FP32 限值 `1e-4`，TF32/FP16 限值 `5e-3`。探针里 `finite_error` 只统计有限元素，判定还要求 `nonfinite=0`。用 [绘图脚本](scripts/plot_coverage.py) 从探针输出重建上图。
+
+## OpenMP and CUDA roofline benchmarks
 
 ![Measured Arithmetic Intensity vs Performance](docs/roofline.svg)
 
@@ -39,7 +58,7 @@ because the variance between shared CI runners is part of the lesson:
 
 ## GPU Results (`RTX 5070 Ti Laptop, sm_120, CUDA 13.5`)
 
-Every GPU kernel runs on deterministic non-zero inputs and asserts full `max|diff|` against a CPU
+The kernels in `src/kernels_cuda.cu` use deterministic non-zero inputs and compare against a CPU
 reference before reporting milliseconds:
 
 | kernel | CPU 12 threads | GPU | GPU / CPU | max\|diff\| vs CPU |
@@ -61,21 +80,19 @@ reference before reporting milliseconds:
    same memory walls hit by CSR SpMV in [fem-diffusion-cuda](https://github.com/cccjj55/fem-diffusion-cuda),
    [chiplet-signoff-cuda](https://github.com/cccjj55/chiplet-signoff-cuda), and 2D Jacobi in [jacobi-halo-mpi](https://github.com/cccjj55/jacobi-halo-mpi).
 
-## Custom GEMM vs `cuBLAS` Tensor Cores & `ncu` Stall Profiling (`src/cublas_tensor_bench.cu`)
+## Historical GEMM measurements and profiling
 
-To answer *"how far is naive shared-memory tiling from Tensor Core `cuBLAS`, and why?"*, [src/cublas_tensor_bench.cu](src/cublas_tensor_bench.cu) benchmarks 5 GEMM implementations at `n = 1024, 2048` on RTX 5070 Ti (`CC 12.0`, CUDA `12.8`) and profiles each kernel directly with **Nsight Compute 2025.1.0 (`ncu`)**:
+Earlier measurements on the RTX 5070 Ti Laptop at two aligned sizes are retained for context. The fresh [2,048 run](docs/gemm2048.csv) above includes the new validation pass. Throughput varies by run. The custom FP32 kernels and reduced-precision cuBLAS modes use different arithmetic.
 
-![GEMM Scaling vs cuBLAS and NCU Stalls](docs/gemm_cublas_ncu.svg)
+| Variant | 1,024 TFLOP/s | 2,048 TFLOP/s | Error vs FP32 at 2,048 | Nsight Compute occupancy |
+| --- | ---: | ---: | ---: | ---: |
+| Shared memory 32×32 | 1.42 | 1.33 | 8.14e-06 | 66.7% |
+| Register tile 4×4 | 7.14 | 5.90 | 8.14e-06 | 89.7% |
+| cuBLAS FP32 | 16.83 | 18.64 | 0 | 16.6% |
+| cuBLAS TF32 | 20.87 | 24.69 | 4.23e-04 | 8.3% |
+| cuBLAS FP16, FP32 accumulation | 38.46 | 55.33 | 4.23e-04 | 8.3% |
 
-| Variant | `n=1024` (TFLOP/s) | `n=2048` (TFLOP/s) | Rel Err vs `cuBLAS FP32` | `ncu` Occupancy | `ncu` Tensor Pipe | `ncu` MIO Throttle | `ncu` Long Scoreboard |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `gemm_smem_32x32` | 1.42 | 1.33 | `8.14e-06` | 66.7% | 0.0% | **2,965.6%** | **353.5%** |
-| `gemm_reg_4x4` (bank-conflict-free + `float4`) | **7.14** (`5.0×`) | **5.90** (`4.4×`) | `8.14e-06` | **89.7%** | 0.0% | **1,142.9%** (`2.6×` lower) | **127.2%** (`2.8×` lower) |
-| `cublas_fp32_simt` (`cutlass_80_simt_256x128`) | 16.83 | 18.64 | `0.00e+00` | 16.6% | 0.0% | 7.6% | 5.2% |
-| `cublas_tf32_tc` (`tensorop_s1688_256x64`) | 20.87 | 24.69 | `4.23e-04` | 8.3% | **48.3%** | 2.3% | 5.3% |
-| `cublas_fp16_tc` (`tensorop_s16816_256x64`) | **38.46** | **55.33** (`41.6×`) | `4.23e-04` | **8.3%** | **47.4%** | **6.7%** | **18.6%** |
-
-- **Why low occupancy beats high occupancy on compute-bound GEMM**: `gemm_smem_32x32` runs at `66.7%` occupancy yet stalls massively on shared-memory queue (`MIO throttle = 2,965.6%`). Adding `4×4` register tiling cuts MIO pressure `2.6×` (`1.33 → 5.90 TFLOP/s`). Meanwhile CUTLASS `cuBLAS` drops occupancy intentionally to **`8.3%–16.6%`** to allocate `256×128`/`256×64` register tiles and deep async pipelines, eliminating MIO throttling (`2%–8%`) and unlocking **`55.33 TFLOP/s` FP16 Tensor Core throughput**.
+In this capture, ranking by occupancy alone would have selected the register-tiled kernel over faster cuBLAS variants. The original stall chart lacks raw counter definitions, so its percentages are excluded here.
 
 ## Build and run
 
